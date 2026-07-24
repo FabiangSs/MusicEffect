@@ -65,10 +65,22 @@
 
 ## 📸 界面预览
 
-- **首页**：深绿背景、方形圆角封面、封面内嵌实时频谱柱状条动画、当前音效标签 pill（点击展开抽屉）
-- **音效抽屉**：底部滑出、半透明蒙层、9 种音效卡片网格、VIP 标签用渐变高亮
-- **音乐源**：示例曲目 / 本地扫描 / 在线 URL 三种入口
-- **播放控制**：上一首 / 播放暂停 / 下一首 / 随机 / 循环
+### 🖥️ 桌面端 / Desktop
+
+| Windows · 主页 Player | Windows · 音效抽屉 Effects | macOS · 主页 Player |
+|:---:|:---:|:---:|
+| ![Windows 主页](screenshots/desktop_win_main.png) | ![Windows 音效抽屉](screenshots/desktop_win_sound.png) | ![macOS 主页](screenshots/desktop_mac_main.png) |
+
+### 📱 Android
+
+| 主页 Player | 音效抽屉 Effects |
+|:---:|:---:|
+| ![Android 主页](screenshots/android_main.png) | ![Android 音效抽屉](screenshots/android_sound.png) |
+
+> **页面要点 / Highlights**
+> - **首页 Player**：深绿背景、方形圆角封面、封面内嵌实时频谱柱状条动画、当前音效标签 pill（点击展开抽屉）、底部播放控制（上一首 / 播放暂停 / 下一首 / 随机 / 循环）
+> - **音效抽屉 Effects**：底部滑出、半透明蒙层、9 种音效卡片网格、VIP 标签用渐变高亮、已选音效带勾
+> - **音乐源**：示例曲目 / 本地扫描 / 在线 URL 三种入口（右上角 🎵 按钮选曲、📶 按钮切换音效）
 
 ---
 
@@ -217,6 +229,20 @@ SodaMusic is an open-source, cross-platform music player built with **Kotlin Mul
 - 🎼 **Local library scan** (Android MediaStore; Desktop with JFileChooser + last-dir memory)
 - 📡 **MP3/WAV/M4A/FLAC/OGG/AAC** via JLayer pure-Java decoder on Desktop
 - 🎙️ **Live spectrum visualizer**: Android Visualizer API, 256-point FFT on Desktop
+
+### 📸 Screenshots
+
+#### 🖥️ Desktop
+
+| Windows · Player | Windows · Effects Drawer | macOS · Player |
+|:---:|:---:|:---:|
+| ![Windows Player](screenshots/desktop_win_main.png) | ![Windows Effects](screenshots/desktop_win_sound.png) | ![macOS Player](screenshots/desktop_mac_main.png) |
+
+#### 📱 Android
+
+| Player | Effects Drawer |
+|:---:|:---:|
+| ![Android Player](screenshots/android_main.png) | ![Android Effects](screenshots/android_sound.png) |
 
 ### Quick Start (Desktop)
 
