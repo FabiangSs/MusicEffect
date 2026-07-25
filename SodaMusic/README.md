@@ -19,8 +19,8 @@ A cross-platform music player inspired by 汽水音乐 (Soda Music), built with 
 - 🎛️ Platform-native audio backends:
   - **Android**: `MediaPlayer` + native `AudioFx` + `Visualizer`
   - **Desktop/JVM**: `javax.sound.sampled` + custom decode pipeline
-  - **iOS**: `AVAudioPlayer` (system decode/playback)
-- 🎨 Shared DSP engine in pure Kotlin (`BiquadFilter`, `ReverbProcessor`, `DelayProcessor`, `StereoWidener`, `Compressor`) is used by the desktop backend; Android uses native effects, and iOS currently focuses on stable playback
+  - **iOS**: `AVAudioPlayer` + native document picker import (files are copied into app sandbox for playback/scan)
+- 🎨 Shared DSP engine in pure Kotlin (`BiquadFilter`, `ReverbProcessor`, `DelayProcessor`, `StereoWidener`, `Compressor`) is used by the desktop backend; Android uses native effects; iOS provides preset-style playback tuning with platform controls
 
 ## Project Structure
 
@@ -110,7 +110,8 @@ Each preset from vip.jpg configures these blocks with tuned parameters for the d
 
 ## Adding Real Audio Files
 
-- **Local**: Place MP3/WAV/M4A files on device; use the "本地文件" tab to enter the path
+- **Local**: use the "本地文件" tab to browse detected local music (or import via picker where supported)
+- **iOS local files**: use "选择文件…" to import audio via system file picker; imported files are copied into app `Documents/` and appear in "本地文件" scan list
 - **Online**: Paste any HTTP/HTTPS streaming URL (e.g. Icecast, MP3 stream)
 - **Desktop**: `.wav` files are decoded natively; other formats fall back to a demo tone (add JLayer/JavaFX for full MP3)
 - **Android/iOS**: All system-supported formats are hardware-decoded automatically
