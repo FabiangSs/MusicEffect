@@ -1,0 +1,19 @@
+target 'iosApp' do
+  use_frameworks!
+  platform :ios, '14.0'
+
+  # ONNX Runtime Mobile - 轻量级版本（推荐）
+  # pod 'onnxruntime-mobile-c'
+
+  # 或者使用完整版本
+  # pod 'onnxruntime-c'
+
+end
+
+post_install do |installer|
+  installer.pods_project.targets.each do |target|
+    target.build_configurations.each do |config|
+      config.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] = '14.0'
+    end
+  end
+end
