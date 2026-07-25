@@ -1,8 +1,12 @@
 package com.sodamusic.player.audio.effects
 
+import kotlin.math.PI
 import kotlin.math.cos
+import kotlin.math.exp
 import kotlin.math.ln
+import kotlin.math.pow
 import kotlin.math.sin
+import kotlin.math.sqrt
 
 /**
  * Minimal radix-2 Cooley-Tukey FFT for power-of-two real input.
@@ -24,7 +28,7 @@ object FFT {
         val im = FloatArray(n)
         // Hann window to reduce spectral leakage.
         for (i in 0 until n) {
-            val w = 0.5f - 0.5f * cos(2f * Math.PI.toFloat() * i / (n - 1))
+            val w = 0.5f - 0.5f * cos(2f * PI.toFloat() * i / (n - 1))
             re[i] = mono[i] * w
         }
         fft(re, im)
@@ -37,14 +41,14 @@ object FFT {
         var maxVal = 1e-9f
         val mags = FloatArray(half)
         for (k in 1 until half) {
-            val mag = Math.sqrt((re[k] * re[k] + im[k] * im[k]).toDouble()).toFloat()
+            val mag = sqrt(re[k] * re[k] + im[k] * im[k])
             mags[k] = mag
             if (mag > maxVal) maxVal = mag
         }
         for (b in 0 until bands) {
             val lo = ln((prevBin + 1).toFloat()).coerceAtLeast(0f)
             val hi = (logHalf * (b + 1) / bands).coerceIn(lo, logHalf)
-            val binHi = Math.exp(hi.toDouble()).toInt().coerceIn(prevBin + 1, half)
+            val binHi = exp(hi).toInt().coerceIn(prevBin + 1, half)
             var sum = 0f
             var count = 0
             for (k in (prevBin + 1)..binHi) {
@@ -52,7 +56,7 @@ object FFT {
             }
             val avg = if (count > 0) sum / count else 0f
             // Normalize + perceptual curve.
-            out[b] = ((avg / maxVal).toDouble().pow(0.6)).toFloat().coerceIn(0f, 1f)
+            out[b] = (avg / maxVal).pow(0.6f).coerceIn(0f, 1f)
             prevBin = binHi
         }
         return out
@@ -75,7 +79,7 @@ object FFT {
         // Butterfly.
         var len = 2
         while (len <= n) {
-            val ang = -2.0 * Math.PI / len
+            val ang = -2.0 * PI / len
             val wre = cos(ang).toFloat()
             val wim = sin(ang).toFloat()
             var i = 0
@@ -97,6 +101,4 @@ object FFT {
             len *= 2
         }
     }
-
-    private fun Double.pow(e: Double) = Math.pow(this, e)
 }

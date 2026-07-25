@@ -1,6 +1,7 @@
 package com.sodamusic.player.audio.effects
 
 import kotlin.math.abs
+import kotlin.math.pow
 
 /**
  * Simple feed-forward compressor/limiter. Applies gain reduction
@@ -43,7 +44,7 @@ class Compressor(private val sampleRate: Int) {
         return (1f / samples).coerceIn(0f, 1f)
     }
 
-    private fun dbToLinear(db: Float) = Math.pow(10.0, db / 20.0).toFloat()
+    private fun dbToLinear(db: Float) = 10.0.pow(db / 20.0).toFloat()
     private fun linearToDb(lin: Float): Float {
         val safe = lin.coerceAtLeast(1e-10f)
         return (20.0 * kotlin.math.ln(safe.toDouble()) / kotlin.math.ln(10.0)).toFloat()

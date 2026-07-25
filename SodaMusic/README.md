@@ -17,10 +17,10 @@ A cross-platform music player inspired by 汽水音乐 (Soda Music), built with 
   - 复古唱片 (Vintage) — band-pass + wow/flutter + vinyl noise + saturation
 - 📂 **Multiple sources** — local files, online streams, demo tracks
 - 🎛️ Platform-native audio backends:
-  - **Android**: `MediaExtractor` + `MediaCodec` + `AudioTrack` (low-latency, hardware decode)
-  - **Desktop/JVM**: `javax.sound.sampled` with pure-Kotlin WAV PCM reader
-  - **iOS**: `AVAudioEngine` + `AVAudioPlayerNode` + `AVAudioFile` (system decode)
-- 🎨 Shared DSP engine in pure Kotlin (`BiquadFilter`, `ReverbProcessor`, `DelayProcessor`, `StereoWidener`, `Compressor`) — effects sound identical across all platforms
+  - **Android**: `MediaPlayer` + native `AudioFx` + `Visualizer`
+  - **Desktop/JVM**: `javax.sound.sampled` + custom decode pipeline
+  - **iOS**: `AVAudioPlayer` (system decode/playback)
+- 🎨 Shared DSP engine in pure Kotlin (`BiquadFilter`, `ReverbProcessor`, `DelayProcessor`, `StereoWidener`, `Compressor`) is used by the desktop backend; Android uses native effects, and iOS currently focuses on stable playback
 
 ## Project Structure
 
@@ -36,7 +36,7 @@ SodaMusic/
 │       │       └── ui/        # Compose screens + components
 │       ├── androidMain/       # Android backend (AudioTrack, MediaCodec)
 │       ├── desktopMain/       # JVM backend (javax.sound)
-│       └── iosMain/           # iOS backend (AVAudioEngine)
+│       └── iosMain/           # iOS backend (AVAudioPlayer)
 └── gradle/
 ```
 
@@ -57,7 +57,42 @@ Open the project in Android Studio and run the `composeApp` Android configuratio
 ```
 
 ### iOS
-Open the project in Xcode after generating via KMP (use Kotlin Multiplatform plugin or `./gradlew :composeApp:embedAndSignAppleFrameworkForXcode`), or open the `iosApp` in Android Studio's KMP wizard.
+Build KMP framework (simulator arm64):
+
+```bash
+./gradlew :composeApp:linkDebugFrameworkIosSimulatorArm64
+```
+
+Build iOS app for simulator:
+
+```bash
+xcodebuild \
+  -project iosApp/iosApp.xcodeproj \
+  -scheme iosApp \
+  -configuration Debug \
+  -sdk iphonesimulator \
+  -derivedDataPath iosApp/build \
+  CODE_SIGNING_ALLOWED=NO \
+  build
+```
+
+Run on simulator (replace `DEVICE_UDID` with your target simulator):
+
+```bash
+xcrun simctl boot DEVICE_UDID
+xcrun simctl bootstatus DEVICE_UDID -b
+open -a Simulator --args -CurrentDeviceUDID DEVICE_UDID
+xcrun simctl install DEVICE_UDID iosApp/build/Build/Products/Debug-iphonesimulator/SodaMusic.app
+xcrun simctl launch DEVICE_UDID com.sodamusic.player
+```
+
+Optional package artifact:
+
+```bash
+ditto -c -k --sequesterRsrc --keepParent \
+  iosApp/build/Build/Products/Debug-iphonesimulator/SodaMusic.app \
+  iosApp/build/SodaMusic-ios-simulator-debug.zip
+```
 
 ## DSP Implementation Details
 

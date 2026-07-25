@@ -119,7 +119,7 @@ fun PlayerScreen() {
         when {
             startupPath != null -> pickAndPlayLocal(startupPath)
             hasNativeFilePicker -> {
-                val picked = withContext(Dispatchers.IO) { openAudioFilePicker() }
+                val picked = withContext(Dispatchers.Default) { openAudioFilePicker() }
                 if (!picked.isNullOrBlank()) {
                     pickAndPlayLocal(picked.trim())
                 } else {
@@ -171,7 +171,7 @@ fun PlayerScreen() {
                             onClick = {
                                 if (hasNativeFilePicker) {
                                     scope.launch {
-                                        val picked = withContext(Dispatchers.IO) { openAudioFilePicker() }
+                                        val picked = withContext(Dispatchers.Default) { openAudioFilePicker() }
                                         if (!picked.isNullOrBlank()) pickAndPlayLocal(picked.trim())
                                     }
                                 } else {

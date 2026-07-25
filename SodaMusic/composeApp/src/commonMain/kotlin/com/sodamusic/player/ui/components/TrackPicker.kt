@@ -86,7 +86,7 @@ fun TrackPicker(
                         fun rescan() {
                             scanned = null
                             scope.launch {
-                                scanned = withContext(Dispatchers.IO) { scanLocalTracks() }
+                                scanned = withContext(Dispatchers.Default) { scanLocalTracks() }
                             }
                         }
                         LaunchedEffect(Unit) { rescan() }
@@ -123,7 +123,7 @@ fun TrackPicker(
                             OutlinedButton(
                                 onClick = {
                                     scope.launch {
-                                        val picked = withContext(Dispatchers.IO) { openAudioFilePicker() }
+                                        val picked = withContext(Dispatchers.Default) { openAudioFilePicker() }
                                         if (!picked.isNullOrBlank()) onPickLocal(picked.trim())
                                     }
                                 }
@@ -194,7 +194,7 @@ private fun TrackRow(track: Track, onClick: () -> Unit) {
 
 private fun formatLen(ms: Long): String {
     val s = ms / 1000
-    return "%d:%02d".format(s / 60, s % 60)
+    return "${s / 60}:${(s % 60).toString().padStart(2, '0')}"
 }
 
 @Composable

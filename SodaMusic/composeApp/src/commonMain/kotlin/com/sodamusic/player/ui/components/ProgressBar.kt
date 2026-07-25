@@ -48,5 +48,5 @@ private fun formatTime(ms: Long): String {
     val totalSec = ms / 1000
     val m = totalSec / 60
     val s = totalSec % 60
-    return "%d:%02d".format(m, s)
+    return "$m:${s.toString().padStart(2, '0')}"
 }

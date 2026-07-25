@@ -3,6 +3,7 @@ package com.sodamusic.player.audio.effects
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.min
+import kotlin.math.pow
 import kotlin.math.sin
 import kotlin.math.sqrt
 
@@ -22,7 +23,7 @@ class BiquadFilter(private val sampleRate: Int) {
     private var y1 = 0f; private var y2 = 0f
 
     fun setPeaking(freqHz: Float, q: Float, gainDb: Float) {
-        val a = sqrt(Math.pow(10.0, gainDb / 40.0)).toFloat()
+        val a = sqrt(10.0.pow(gainDb / 40.0).toFloat())
         val w0 = 2f * PI.toFloat() * freqHz / sampleRate
         val alpha = sin(w0) / (2f * q)
         val cosW = cos(w0)
@@ -32,7 +33,7 @@ class BiquadFilter(private val sampleRate: Int) {
     }
 
     fun setLowShelf(freqHz: Float, gainDb: Float) {
-        val a = sqrt(Math.pow(10.0, gainDb / 40.0)).toFloat()
+        val a = sqrt(10.0.pow(gainDb / 40.0).toFloat())
         val w0 = 2f * PI.toFloat() * freqHz / sampleRate
         val s = 1f
         val alpha = sin(w0) / 2f * sqrt((a + 1f / a) * (1f / s - 1f) + 2f)
@@ -48,7 +49,7 @@ class BiquadFilter(private val sampleRate: Int) {
     }
 
     fun setHighShelf(freqHz: Float, gainDb: Float) {
-        val a = sqrt(Math.pow(10.0, gainDb / 40.0)).toFloat()
+        val a = sqrt(10.0.pow(gainDb / 40.0).toFloat())
         val w0 = 2f * PI.toFloat() * freqHz / sampleRate
         val s = 1f
         val alpha = sin(w0) / 2f * sqrt((a + 1f / a) * (1f / s - 1f) + 2f)
