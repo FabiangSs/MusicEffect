@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.QueueMusic
 import androidx.compose.material.icons.filled.Equalizer
 import androidx.compose.material.icons.filled.LibraryMusic
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -52,12 +53,14 @@ import com.sodamusic.player.ui.LocalPlayer
 import com.sodamusic.player.ui.components.CoverArt
 import com.sodamusic.player.ui.components.EffectsDrawer
 import com.sodamusic.player.ui.components.PlaybackControls
+import com.sodamusic.player.ui.components.PlaylistSheet
 import com.sodamusic.player.ui.components.ProgressBar
 import com.sodamusic.player.ui.components.TrackPicker
 import com.sodamusic.player.utils.getStartupTrackPath
 import com.sodamusic.player.utils.hasNativeFilePicker
 import com.sodamusic.player.utils.openAudioFilePicker
 import com.sodamusic.player.utils.resolveDisplayName
+import com.sodamusic.player.utils.scanLocalTracks
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -73,8 +76,11 @@ fun PlayerScreen() {
     val shuffle by player.isShuffle.collectAsState()
     val repeat by player.repeatMode.collectAsState()
     val spectrum by player.spectrum.collectAsState()
+    val queue by player.queue.collectAsState()
     var showPicker by remember { mutableStateOf(!hasNativeFilePicker) }
+    var hasLocalOnStart by remember { mutableStateOf(false) }
     var showEffects by remember { mutableStateOf(false) }
+    var showPlaylist by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
 
     val demoTracks = remember {
@@ -102,7 +108,7 @@ fun PlayerScreen() {
             artist = "本地文件",
             source = source
         )
-        player.setQueue(demoTracks + track)
+        player.setQueue(listOf(track))
         player.play(track)
     }
 
@@ -119,13 +125,22 @@ fun PlayerScreen() {
         when {
             startupPath != null -> pickAndPlayLocal(startupPath)
             hasNativeFilePicker -> {
-                val picked = withContext(Dispatchers.Default) { openAudioFilePicker() }
-                if (!picked.isNullOrBlank()) {
-                    pickAndPlayLocal(picked.trim())
-                } else {
-                    // User cancelled the system picker — fall back to in-app dialog so
-                    // they can at least pick a demo track.
+                // If the sandbox already has local audio (e.g. mp3 dropped into
+                // Documents via iOS file sharing), skip the system picker and land
+                // directly on the Local tab of the in-app picker.
+                val local = withContext(Dispatchers.Default) { scanLocalTracks() }
+                if (local.isNotEmpty()) {
+                    hasLocalOnStart = true
                     showPicker = true
+                } else {
+                    val picked = withContext(Dispatchers.Default) { openAudioFilePicker() }
+                    if (!picked.isNullOrBlank()) {
+                        pickAndPlayLocal(picked.trim())
+                    } else {
+                        // User cancelled the system picker — fall back to in-app dialog so
+                        // they can at least pick a demo track.
+                        showPicker = true
+                    }
                 }
             }
             else -> showPicker = true
@@ -183,6 +198,15 @@ fun PlayerScreen() {
                                 Icons.Default.LibraryMusic,
                                 contentDescription = "打开音频文件",
                                 tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        // Play queue / playlist panel
+                        IconButton(onClick = { showPlaylist = true }) {
+                            Icon(
+                                Icons.AutoMirrored.Filled.QueueMusic,
+                                contentDescription = "播放列表",
+                                tint = if (queue.isNotEmpty()) MaterialTheme.colorScheme.primary
+                                else MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
                     },
@@ -294,6 +318,36 @@ fun PlayerScreen() {
                 }
             }
         }
+
+        // Play queue panel overlays the bottom of the screen with a scrim.
+        if (showPlaylist) {
+            val dismissInteraction = remember { MutableInteractionSource() }
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.5f))
+                    .align(Alignment.BottomCenter)
+                    .clickable(
+                        interactionSource = dismissInteraction,
+                        indication = null,
+                        onClick = { showPlaylist = false }
+                    ),
+                contentAlignment = Alignment.BottomCenter
+            ) {
+                // Consume taps on the sheet itself so they don't also dismiss it.
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    color = Color.Transparent
+                ) {
+                    PlaylistSheet(
+                        queue = queue,
+                        currentTrack = currentTrack,
+                        onSelect = { player.play(it) },
+                        onClose = { showPlaylist = false }
+                    )
+                }
+            }
+        }
     }
 
     if (showPicker) {
@@ -309,7 +363,7 @@ fun PlayerScreen() {
                     artist = "在线播放",
                     source = TrackSource.Online(url)
                 )
-                player.setQueue(demoTracks + track)
+                player.setQueue(listOf(track))
                 player.play(track)
                 showPicker = false
             },
@@ -319,6 +373,12 @@ fun PlayerScreen() {
                 player.play(track)
                 showPicker = false
             },
+            onPlayLocal = { track, list ->
+                player.setQueue(list)
+                player.play(track)
+                showPicker = false
+            },
+            startOnLocal = hasLocalOnStart,
             onDismiss = { showPicker = false }
         )
     }

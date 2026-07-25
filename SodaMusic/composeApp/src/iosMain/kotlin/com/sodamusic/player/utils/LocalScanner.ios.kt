@@ -15,28 +15,35 @@ private val supportedExts = setOf("mp3", "m4a", "aac", "wav", "aif", "aiff", "ca
 actual suspend fun scanLocalTracks(): List<Track> {
     val docsDir = "${NSHomeDirectory()}/Documents"
     val fileManager = NSFileManager.defaultManager
-    val names = fileManager.contentsOfDirectoryAtPath(docsDir, error = null) ?: return emptyList()
+    // Depth-first walk so audio nested in subfolders is also discovered.
+    val enumerator = fileManager.enumeratorAtPath(docsDir) ?: return emptyList()
 
     val tracks = mutableListOf<Track>()
-    for ((idx, raw) in names.withIndex()) {
-        val fileName = raw as? String ?: continue
-        val ext = fileName.substringAfterLast('.', "").lowercase()
+    var idx = 0
+    while (true) {
+        val rel = enumerator.nextObject() as? String ?: break
+        val ext = rel.substringAfterLast('.', "").lowercase()
         if (ext !in supportedExts) continue
-        val path = "$docsDir/$fileName"
+        val path = "$docsDir/$rel"
         if (!fileManager.fileExistsAtPath(path)) continue
-
-        val url = NSURL.fileURLWithPath(path)
-        val audioPlayer = AVAudioPlayer(url, null)
-        val durationMs = ((audioPlayer?.duration ?: 0.0) * 1000.0).toLong().coerceAtLeast(0L)
+        val fileName = rel.substringAfterLast('/')
         val title = fileName.substringBeforeLast('.').ifBlank { "音频文件" }
-        tracks += Track(
-            id = "ios_local_${abs(path.hashCode())}_$idx",
-            title = title,
-            artist = "本地文件",
-            durationMs = durationMs,
-            source = TrackSource.Local(path),
-            coverColor = colorForTitle(title)
-        )
+        try {
+            val url = NSURL.fileURLWithPath(path)
+            val audioPlayer = AVAudioPlayer(url, null)
+            val durationMs = ((audioPlayer?.duration ?: 0.0) * 1000.0).toLong().coerceAtLeast(0L)
+            tracks += Track(
+                id = "ios_local_${abs(path.hashCode())}_$idx",
+                title = title,
+                artist = "本地文件",
+                durationMs = durationMs,
+                source = TrackSource.Local(path),
+                coverColor = colorForTitle(title)
+            )
+        } catch (t: Throwable) {
+            // Skip unreadable / corrupt files instead of aborting the whole scan.
+        }
+        idx++
     }
     return tracks.sortedBy { it.title.lowercase() }
 }

@@ -54,9 +54,11 @@ fun TrackPicker(
     onPickOnline: (String) -> Unit,
     demoTracks: List<Track>,
     onSelectTrack: (Track) -> Unit,
+    onPlayLocal: (track: Track, queue: List<Track>) -> Unit,
+    startOnLocal: Boolean = false,
     onDismiss: () -> Unit
 ) {
-    var mode by remember { mutableStateOf<Tab>(Tab.Demos) }
+    var mode by remember { mutableStateOf(if (startOnLocal) Tab.Local else Tab.Demos) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -93,24 +95,35 @@ fun TrackPicker(
                         val list = scanned
                         if (list == null) {
                             Text("正在扫描本地音乐…", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
-                        } else if (list.isEmpty()) {
-                            Text(
-                                "未找到本地音乐。请授予音频访问权限后重试，或点下方按钮手动选择文件。",
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                fontSize = 13.sp
-                            )
-                            Spacer(Modifier.height(6.dp))
-                            OutlinedButton(onClick = { rescan() }) { Text("重新扫描 / 授权") }
                         } else {
-                            Text(
-                                "共 ${list.size} 首",
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                fontSize = 12.sp,
-                                modifier = Modifier.padding(bottom = 6.dp)
-                            )
-                            LazyColumn(modifier = Modifier.height(280.dp)) {
-                                items(list) { track ->
-                                    TrackRow(track = track, onClick = { onSelectTrack(track) })
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    if (list.isEmpty()) "未找到本地音乐" else "共 ${list.size} 首",
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    fontSize = 12.sp
+                                )
+                                TextButton(onClick = { rescan() }) { Text("重新扫描", fontSize = 12.sp) }
+                            }
+                            if (list.isEmpty()) {
+                                Text(
+                                    "把 mp3 放进 app 的 Documents 目录(iOS 可经 Finder/文件 App 文件共享拖入),再点「重新扫描」;或用下方「选择文件…」手动导入。",
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    fontSize = 12.sp
+                                )
+                            } else {
+                                Button(
+                                    onClick = { onPlayLocal(list.first(), list) },
+                                    modifier = Modifier.fillMaxWidth()
+                                ) { Text("▶ 全部播放") }
+                                Spacer(Modifier.height(6.dp))
+                                LazyColumn(modifier = Modifier.height(232.dp)) {
+                                    items(list) { track ->
+                                        TrackRow(track = track, onClick = { onPlayLocal(track, list) })
+                                    }
                                 }
                             }
                         }
