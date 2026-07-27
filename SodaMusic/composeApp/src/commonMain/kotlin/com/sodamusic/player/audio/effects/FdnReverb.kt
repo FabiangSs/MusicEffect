@@ -26,6 +26,7 @@ class FdnReverb(private val sampleRate: Int) {
     private val lines: Array<Line>
     private val damp: Array<OnePole>
     private val ap: Array<AllPass>
+    private val tap = FloatArray(8)   // reused tap buffer (no per-sample alloc)
     private var wet = 0f
     private var dry = 1f
 
@@ -79,12 +80,15 @@ class FdnReverb(private val sampleRate: Int) {
         return y
     }
 
-    /** Stereo-in / stereo-out. */
-    fun process(lin: Float, rin: Float): Pair<Float, Float> {
+    /**
+     * Stereo-in / stereo-out. Writes the wet/dry mix into out[0] (L) and out[1] (R)
+     * of the supplied [out] buffer rather than returning a Pair, so the per-sample
+     * loop allocates nothing.
+     */
+    fun processInto(lin: Float, rin: Float, out: FloatArray) {
         var inp = 0.5f * (lin + rin)
         for (i in ap.indices) inp = allPass(i, inp)
 
-        val tap = FloatArray(8)
         for (i in lines.indices) {
             val l = lines[i]
             var idx = l.pos - 1
@@ -105,6 +109,7 @@ class FdnReverb(private val sampleRate: Int) {
 
         val wL = 0.5f * (tap[0] + tap[1] - tap[2] - tap[3])
         val wR = 0.5f * (tap[4] + tap[5] - tap[6] - tap[7])
-        return (lin * dry + wL * wet) to (rin * dry + wR * wet)
+        out[0] = lin * dry + wL * wet
+        out[1] = rin * dry + wR * wet
     }
 }

@@ -40,6 +40,9 @@ class EffectProcessor(private val sampleRate: Int) {
     // Reusable scratch buffers, grown on first use.
     private var left = FloatArray(0)
     private var right = FloatArray(0)
+    // Reused stereo output holder for the HRTF/reverb renderers so the per-sample
+    // loop allocates nothing (avoids Pair<Float,Float> boxing).
+    private val stereoOut = FloatArray(2)
 
     var currentEffect: AudioEffect = AudioEffect.NONE
         private set
@@ -238,17 +241,19 @@ class EffectProcessor(private val sampleRate: Int) {
                 SpatialMode.ROTATE -> {
                     val mid = 0.5f * (l + r)
                     val side = 0.5f * (l - r)
-                    val (ml, mr) = hrtfMid.render(mid)
-                    val (sl, sr) = hrtfSide.render(side)
+                    hrtfMid.renderInto(mid, stereoOut)
+                    val ml = stereoOut[0]; val mr = stereoOut[1]
+                    hrtfSide.renderInto(side, stereoOut)
+                    val sl = stereoOut[0]; val sr = stereoOut[1]
                     l = ml + sl
                     r = mr + sr
                 }
                 SpatialMode.FRONT -> {
                     val mid = 0.5f * (l + r)
                     val side = 0.5f * (l - r)
-                    val (ml, mr) = hrtfMid.render(mid)
-                    l = ml + side
-                    r = mr - side
+                    hrtfMid.renderInto(mid, stereoOut)
+                    l = stereoOut[0] + side
+                    r = stereoOut[1] - side
                 }
                 SpatialMode.KARAOKE -> {
                     val mid = 0.5f * (l + r)
@@ -273,8 +278,8 @@ class EffectProcessor(private val sampleRate: Int) {
 
             // FDN reverb.
             if (useReverb) {
-                val (rl, rr) = reverb.process(l, r)
-                l = rl; r = rr
+                reverb.processInto(l, r, stereoOut)
+                l = stereoOut[0]; r = stereoOut[1]
             }
 
             // Vinyl wow/flutter + noise.

@@ -65,8 +65,13 @@ class HrtfBinaural(private val sampleRate: Int) {
         lfoPhase = 0f
     }
 
-    /** Render one mono input sample to a stereo (L,R) pair. theta>0 -> source right. */
-    fun render(input: Float): Pair<Float, Float> {
+    /**
+     * Render one mono input sample to a stereo (L,R) pair. theta>0 -> source right.
+     *
+     * Writes L into out[0] and R into out[1] of the supplied [out] buffer (length >= 2)
+     * rather than returning a Pair, so the hot per-sample loop allocates nothing.
+     */
+    fun renderInto(input: Float, out: FloatArray) {
         val theta = if (rotating) {
             val t = sin(lfoPhase) * lfoDepth
             lfoPhase += 2f * PI.toFloat() * lfoRate / sampleRate
@@ -113,7 +118,8 @@ class HrtfBinaural(private val sampleRate: Int) {
             val out = ear.pinna.processSample(ss)
             if (e == 0) l = out else r = out
         }
-        return (l * gain) to (r * gain)
+        out[0] = l * gain
+        out[1] = r * gain
     }
 
     companion object {
