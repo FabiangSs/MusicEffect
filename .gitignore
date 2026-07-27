@@ -31,6 +31,8 @@ build/
 *.dex
 local.properties
 **/local.properties
+.cxx/
+**/.cxx/
 
 # iOS
 Pods/

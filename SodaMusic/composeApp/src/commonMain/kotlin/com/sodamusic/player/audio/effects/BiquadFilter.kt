@@ -73,6 +73,15 @@ class BiquadFilter(private val sampleRate: Int) {
         apply(nb0, nb1, nb2, na1, na2, a0)
     }
 
+    fun setNotch(freqHz: Float, q: Float) {
+        val w0 = 2f * PI.toFloat() * freqHz / sampleRate
+        val alpha = sin(w0) / (2f * q)
+        val cosW = cos(w0)
+        val nb0 = 1f; val nb1 = -2f * cosW; val nb2 = 1f
+        val a0 = 1f + alpha; val na1 = -2f * cosW; val na2 = 1f - alpha
+        apply(nb0, nb1, nb2, na1, na2, a0)
+    }
+
     fun setLowPass(freqHz: Float, q: Float) {
         val w0 = 2f * PI.toFloat() * freqHz / sampleRate
         val alpha = sin(w0) / (2f * q)

@@ -1,137 +1,194 @@
 package com.sodamusic.player.audio.effects
 
-import kotlin.math.PI
-import kotlin.math.sin
+import kotlin.math.abs
 import kotlin.math.tanh
-import kotlin.random.Random
 
 /**
- * Chains all DSP blocks: EQ (bank of biquads) -> compressor ->
- * stereo widener -> delay -> reverb. configure() applies a preset.
- * Processes interleaved stereo float blocks [-1, 1].
+ * Chains all DSP blocks. Mirrors the native C engine (soda_dsp.c) so desktop
+ * and Android sound the same:
  *
- * All internal scratch buffers are reused across calls to avoid GC pressure.
+ *   EQ (5-band, separate L/R) -> compressor -> saturation ->
+ *   spatial stage (HRTF binaural / karaoke) -> M/S widener ->
+ *   FDN reverb -> vinyl wow/flutter -> soft-clip.
+ *
+ * The spatial presets (360° / 3D / spatial / live / hall) render the Mid signal
+ * to a static front HRTF and the Side (ambience) signal through a rotating
+ * HRTF, so the sound genuinely orbits the head instead of faking width with a
+ * Haas delay. Processes interleaved stereo float [-1, 1]; all scratch buffers
+ * are reused across calls.
  */
 class EffectProcessor(private val sampleRate: Int) {
 
-    // EQ bank: 5 parametric bands
-    private val eqLowShelf = BiquadFilter(sampleRate)
-    private val eqLowMid = BiquadFilter(sampleRate)
-    private val eqMid = BiquadFilter(sampleRate)
-    private val eqHighMid = BiquadFilter(sampleRate)
-    private val eqHighShelf = BiquadFilter(sampleRate)
+    // EQ: 5 bands, with SEPARATE state per channel (the old single-biquad chain
+    // leaked state between L and R - fixed here to match the C engine).
+    private val eqL = Array(5) { BiquadFilter(sampleRate) }
+    private val eqR = Array(5) { BiquadFilter(sampleRate) }
 
-    private val compressor = Compressor(sampleRate)
-    private val widener = StereoWidener()
-    private val delay = DelayProcessor(sampleRate)
-    private val reverb = ReverbProcessor(sampleRate)
+    private val compL = Compressor(sampleRate)
+    private val compR = Compressor(sampleRate)
+    private val reverb = FdnReverb(sampleRate)
+    private val hrtfMid = HrtfBinaural(sampleRate)
+    private val hrtfSide = HrtfBinaural(sampleRate)
+    private val bassKeep = OnePole()   // karaoke: keep center bass
+    private val vinyl = VinylProcessor(sampleRate)
 
-    // Reusable scratch buffers. Grown on first use and reused thereafter.
+    private var spatialMode = SpatialMode.NONE
+    private var satDrive = 0f
+    private var sideGain = 1f
+    private var outGain = 1f
+
+    // Reusable scratch buffers, grown on first use.
     private var left = FloatArray(0)
     private var right = FloatArray(0)
-    private var tmpL = FloatArray(0)
-    private var tmpR = FloatArray(0)
-
-    // Vintage effect: soft saturation + wow/flutter
-    private var saturation = 0f
-    private var wowAmount = 0f
-    private var noiseAmount = 0f
-    private var phase = 0f
 
     var currentEffect: AudioEffect = AudioEffect.NONE
         private set
 
-    init { configure(AudioEffect.NONE) }
+    init {
+        bassKeep.set(sampleRate, 220f)
+        configure(AudioEffect.NONE)
+    }
 
     fun configure(effect: AudioEffect) {
         currentEffect = effect
-        // Reset all to neutral first
-        eqLowShelf.setLowShelf(200f, 0f)
-        eqLowMid.setPeaking(500f, 1f, 0f)
-        eqMid.setPeaking(1500f, 1f, 0f)
-        eqHighMid.setPeaking(4000f, 1f, 0f)
-        eqHighShelf.setHighShelf(6000f, 0f)
-        compressor.setParameters(0f, 1f, 10f, 100f, 0f)
-        widener.setWidth(1f)
-        delay.setDelay(0f, 0f, 0f, 0f)
-        reverb.setMix(0f)
-        saturation = 0f; wowAmount = 0f; noiseAmount = 0f
+
+        // Neutral baseline.
+        eqSet(0, PEAKING, 500f, 1f, 0f)
+        eqSet(1, PEAKING, 1500f, 1f, 0f)
+        eqSet(2, PEAKING, 4000f, 1f, 0f)
+        eqSet(3, LOWSHELF, 200f, 1f, 0f)
+        eqSet(4, HIGHSHELF, 6000f, 1f, 0f)
+        compL.setParameters(0f, 1f, 10f, 100f, 0f)
+        compR.setParameters(0f, 1f, 10f, 100f, 0f)
+        sideGain = 1f; satDrive = 0f; outGain = 1f
+        spatialMode = SpatialMode.NONE
+        reverb.setT60(1.0f); reverb.setDamping(6000f); reverb.setMix(0f)
+        vinyl.set(0f, 0f, 0f)
+        hrtfMid.place(0f, 0f); hrtfSide.place(0f, 0f)
+        hrtfMid.gain = 1f; hrtfSide.gain = 0f
 
         when (effect) {
-            AudioEffect.NONE -> { /* neutral */ }
+            AudioEffect.NONE -> Unit
 
             AudioEffect.SMART -> {
-                eqLowShelf.setLowShelf(150f, 3f)
-                eqHighShelf.setHighShelf(8000f, 2f)
-                eqMid.setPeaking(3000f, 1.5f, 2f)
-                compressor.setParameters(-12f, 2f, 10f, 200f, 1f)
-                widener.setWidth(1.2f)
+                eqSet(3, LOWSHELF, 150f, 1f, 3f)
+                eqSet(2, PEAKING, 3000f, 1.5f, 2f)
+                eqSet(4, HIGHSHELF, 8000f, 1f, 2f)
+                compL.setParameters(-12f, 2f, 10f, 200f, 1f)
+                compR.setParameters(-12f, 2f, 10f, 200f, 1f)
+                sideGain = 1.2f
             }
 
             AudioEffect.SURROUND_360 -> {
-                widener.setWidth(3.2f)
-                delay.setDelay(12f, 25f, 0.2f, 0.35f)
-                reverb.setMix(0.25f)
-                eqHighShelf.setHighShelf(8000f, 1.5f)
+                spatialMode = SpatialMode.ROTATE
+                hrtfSide.rotate(0.12f, 1.05f)
+                hrtfMid.place(0f, 0.15f)
+                hrtfMid.gain = 1.0f; hrtfSide.gain = 1.1f
+                reverb.setT60(2.0f); reverb.setDamping(5500f); reverb.setMix(0.28f)
+                eqSet(4, HIGHSHELF, 8000f, 1f, 1.5f)
+                sideGain = 1.15f
             }
 
             AudioEffect.SUPER_BASS -> {
-                eqLowShelf.setLowShelf(80f, 12f)
-                eqLowMid.setPeaking(200f, 0.8f, 4f)
-                compressor.setParameters(-14f, 3f, 8f, 150f, 2f)
-                widener.setWidth(1.1f)
+                eqSet(3, LOWSHELF, 80f, 1f, 12f)
+                eqSet(0, PEAKING, 200f, 0.8f, 4f)
+                compL.setParameters(-14f, 3f, 8f, 150f, 2f)
+                compR.setParameters(-14f, 3f, 8f, 150f, 2f)
+                sideGain = 1.05f
+                outGain = 0.9f
             }
 
             AudioEffect.CLEAR_VOCALS -> {
-                eqLowShelf.setLowShelf(250f, -4f)
-                eqMid.setPeaking(2500f, 1.2f, 5f)
-                eqHighMid.setPeaking(5000f, 0.8f, 3f)
-                eqHighShelf.setHighShelf(8000f, 2f)
-                compressor.setParameters(-10f, 2f, 5f, 100f, 1f)
-                widener.setWidth(0.85f)
+                eqSet(3, LOWSHELF, 250f, 1f, -4f)
+                eqSet(1, PEAKING, 2500f, 1.2f, 5f)
+                eqSet(2, PEAKING, 5000f, 0.8f, 3f)
+                eqSet(4, HIGHSHELF, 8000f, 1f, 2f)
+                compL.setParameters(-10f, 2f, 5f, 100f, 1f)
+                compR.setParameters(-10f, 2f, 5f, 100f, 1f)
+                sideGain = 0.9f
             }
 
             AudioEffect.AUDIO_3D -> {
-                widener.setWidth(2.0f)
-                delay.setDelay(7f, 18f, 0.15f, 0.3f)
-                reverb.setMix(0.15f)
-                eqLowShelf.setLowShelf(200f, -2f)
+                spatialMode = SpatialMode.ROTATE
+                hrtfSide.rotate(0.07f, 0.7f)
+                hrtfMid.place(0f, 0.25f)
+                hrtfMid.gain = 1.0f; hrtfSide.gain = 0.9f
+                reverb.setT60(1.4f); reverb.setDamping(6500f); reverb.setMix(0.18f)
+                eqSet(3, LOWSHELF, 200f, 1f, -2f)
+                sideGain = 1.1f
             }
 
             AudioEffect.HIFI_LIVE -> {
-                reverb.setMix(0.3f)
-                widener.setWidth(1.4f)
-                eqHighShelf.setHighShelf(7000f, 3f)
-                eqLowShelf.setLowShelf(120f, 2f)
-                compressor.setParameters(-8f, 2.5f, 15f, 300f, 2f)
+                spatialMode = SpatialMode.FRONT
+                hrtfMid.place(0f, 0.1f)
+                hrtfMid.gain = 1.0f; hrtfSide.gain = 0.0f
+                reverb.setT60(2.4f); reverb.setDamping(5000f); reverb.setMix(0.30f)
+                eqSet(4, HIGHSHELF, 7000f, 1f, 3f)
+                eqSet(3, LOWSHELF, 120f, 1f, 2f)
+                compL.setParameters(-8f, 2.5f, 15f, 300f, 2f)
+                compR.setParameters(-8f, 2.5f, 15f, 300f, 2f)
+                sideGain = 1.2f
             }
 
             AudioEffect.DYNAMIC_EDM -> {
-                eqLowShelf.setLowShelf(100f, 8f)
-                eqHighShelf.setHighShelf(9000f, 6f)
-                eqLowMid.setPeaking(300f, 2f, -3f)
-                compressor.setParameters(-10f, 6f, 3f, 50f, 4f)
-                widener.setWidth(1.6f)
+                eqSet(3, LOWSHELF, 100f, 1f, 8f)
+                eqSet(4, HIGHSHELF, 9000f, 1f, 6f)
+                eqSet(0, PEAKING, 300f, 2f, -3f)
+                compL.setParameters(-10f, 6f, 3f, 50f, 4f)
+                compR.setParameters(-10f, 6f, 3f, 50f, 4f)
+                sideGain = 1.3f
+                satDrive = 0.1f
             }
 
             AudioEffect.ROCK -> {
-                eqLowShelf.setLowShelf(100f, 5f)
-                eqHighMid.setPeaking(3000f, 1f, 3f)
-                eqHighShelf.setHighShelf(6000f, 4f)
-                eqLowMid.setPeaking(400f, 1.5f, -3f)
-                compressor.setParameters(-8f, 5f, 5f, 80f, 3f)
-                saturation = 0.15f
-                widener.setWidth(1.3f)
+                eqSet(3, LOWSHELF, 100f, 1f, 5f)
+                eqSet(2, PEAKING, 3000f, 1f, 3f)
+                eqSet(4, HIGHSHELF, 6000f, 1f, 4f)
+                eqSet(0, PEAKING, 400f, 1.5f, -3f)
+                compL.setParameters(-8f, 5f, 5f, 80f, 3f)
+                compR.setParameters(-8f, 5f, 5f, 80f, 3f)
+                satDrive = 0.15f
+                sideGain = 1.2f
             }
 
             AudioEffect.VINTAGE -> {
-                eqLowShelf.setLowShelf(100f, -8f)
-                eqHighShelf.setHighShelf(5000f, -6f)
-                eqMid.setPeaking(1500f, 0.7f, 2f)
-                saturation = 0.25f
-                wowAmount = 0.003f
-                noiseAmount = 0.0008f
-                reverb.setMix(0.08f)
+                eqSet(3, LOWSHELF, 100f, 1f, -8f)
+                eqSet(4, HIGHSHELF, 5000f, 1f, -6f)
+                eqSet(1, PEAKING, 1500f, 0.7f, 2f)
+                satDrive = 0.25f
+                vinyl.set(0.003f, 0.001f, 0.0008f)
+                reverb.setT60(0.8f); reverb.setDamping(4500f); reverb.setMix(0.10f)
+                sideGain = 0.9f
+            }
+
+            AudioEffect.SPATIAL_AUDIO -> {
+                spatialMode = SpatialMode.ROTATE
+                hrtfSide.rotate(0.09f, 1.25f)
+                hrtfMid.place(0f, 0.2f)
+                hrtfMid.gain = 1.0f; hrtfSide.gain = 1.25f
+                reverb.setT60(2.6f); reverb.setDamping(5200f); reverb.setMix(0.34f)
+                eqSet(4, HIGHSHELF, 8000f, 1f, 1.5f)
+                eqSet(3, LOWSHELF, 100f, 1f, 2f)
+                sideGain = 1.2f
+            }
+
+            AudioEffect.CONCERT_HALL -> {
+                spatialMode = SpatialMode.FRONT
+                hrtfMid.place(0f, 0.08f)
+                hrtfMid.gain = 1.0f; hrtfSide.gain = 0.0f
+                reverb.setT60(3.4f); reverb.setDamping(4500f); reverb.setMix(0.42f)
+                eqSet(4, HIGHSHELF, 7000f, 1f, 2f)
+                eqSet(3, LOWSHELF, 120f, 1f, 2f)
+                sideGain = 1.25f
+            }
+
+            AudioEffect.KARAOKE -> {
+                spatialMode = SpatialMode.KARAOKE
+                eqSet(1, PEAKING, 2500f, 1.2f, 3f)
+                eqSet(4, HIGHSHELF, 8000f, 1f, 2f)
+                reverb.setT60(1.2f); reverb.setDamping(6000f); reverb.setMix(0.12f)
+                sideGain = 1.4f
+                outGain = 0.95f
             }
         }
 
@@ -144,83 +201,124 @@ class EffectProcessor(private val sampleRate: Int) {
      * Frame count = buffer.size / 2 (measured from [offset]).
      */
     fun processInterleaved(buffer: FloatArray, offset: Int, frameCount: Int) {
-        // Grow scratch buffers if needed.
         if (left.size < frameCount) {
             left = FloatArray(frameCount)
             right = FloatArray(frameCount)
-            tmpL = FloatArray(frameCount)
-            tmpR = FloatArray(frameCount)
         }
 
-        // Deinterleave to temporary L/R
+        // Deinterleave.
         for (i in 0 until frameCount) {
             left[i] = buffer[offset + i * 2]
             right[i] = buffer[offset + i * 2 + 1]
         }
 
-        // EQ chain (per-channel)
-        applyEq(left, frameCount)
-        applyEq(right, frameCount)
-
-        // Compression (per-channel) — DO NOT reset compressor per block!
-        // Envelope must track continuously across block boundaries.
-        for (i in 0 until frameCount) {
-            left[i] = compressor.processSample(left[i])
-            right[i] = compressor.processSample(right[i])
+        // EQ chain - separate state per channel, cascaded band-by-band.
+        for (band in 0..4) {
+            eqL[band].processBlock(left, left, 0, frameCount)
+            eqR[band].processBlock(right, right, 0, frameCount)
         }
 
-        // Saturation (tanh-based soft clip replaces hard clipping)
-        if (saturation > 0f) {
-            val drive = 1f + saturation * 4f
-            for (i in 0 until frameCount) {
-                left[i] = tanh(left[i] * drive)
-                right[i] = tanh(right[i] * drive)
+        val drive = if (satDrive > 0f) 1f + satDrive * 4f else 0f
+        val useReverb = reverb.isActive()
+        val useVinyl = vinyl.isActive()
+        val og = outGain
+
+        // Per-sample: compressor -> saturation -> spatial -> widener -> reverb -> vinyl -> out.
+        for (i in 0 until frameCount) {
+            var l = compL.processSample(left[i])
+            var r = compR.processSample(right[i])
+
+            if (drive > 0f) {
+                l = tanh(l * drive)
+                r = tanh(r * drive)
             }
-        }
 
-        // Vintage wow/flutter + noise
-        if (wowAmount > 0f || noiseAmount > 0f) {
-            for (i in 0 until frameCount) {
-                phase += 2f * PI.toFloat() * 0.5f / sampleRate
-                val wow = sin(phase) * wowAmount
-                left[i] = left[i] * (1f + wow) + (Random.nextFloat() - 0.5f) * noiseAmount
-                right[i] = right[i] * (1f + wow) + (Random.nextFloat() - 0.5f) * noiseAmount
+            // Spatial stage.
+            when (spatialMode) {
+                SpatialMode.ROTATE -> {
+                    val mid = 0.5f * (l + r)
+                    val side = 0.5f * (l - r)
+                    val (ml, mr) = hrtfMid.render(mid)
+                    val (sl, sr) = hrtfSide.render(side)
+                    l = ml + sl
+                    r = mr + sr
+                }
+                SpatialMode.FRONT -> {
+                    val mid = 0.5f * (l + r)
+                    val side = 0.5f * (l - r)
+                    val (ml, mr) = hrtfMid.render(mid)
+                    l = ml + side
+                    r = mr - side
+                }
+                SpatialMode.KARAOKE -> {
+                    val mid = 0.5f * (l + r)
+                    val side = 0.5f * (l - r)
+                    val bass = bassKeep.process(mid)
+                    l = side + bass
+                    r = -side + bass
+                }
+                SpatialMode.NONE -> Unit
             }
-        }
 
-        // Stereo widener
-        for (i in 0 until frameCount) {
-            val (l, r) = widener.process(left[i], right[i])
-            left[i] = l; right[i] = r
-        }
+            // M/S widener with a mono-compat clamp (|side| can't run away).
+            if (sideGain != 1f) {
+                val mid = 0.5f * (l + r)
+                var side = 0.5f * (l - r) * sideGain
+                val lim = abs(mid) * 1.5f + 0.05f
+                if (side > lim) side = lim
+                if (side < -lim) side = -lim
+                l = mid + side
+                r = mid - side
+            }
 
-        // Delay + Reverb
-        for (i in 0 until frameCount) {
-            val (l, r) = delay.processStereo(left[i], right[i])
-            tmpL[i] = l; tmpR[i] = r
-        }
-        for (i in 0 until frameCount) {
-            left[i] = reverb.processSample(tmpL[i])
-            right[i] = reverb.processSample(tmpR[i])
-        }
+            // FDN reverb.
+            if (useReverb) {
+                val (rl, rr) = reverb.process(l, r)
+                l = rl; r = rr
+            }
 
-        // Re-interleave with soft tanh safety clip to avoid DAC overflow.
-        for (i in 0 until frameCount) {
-            buffer[offset + i * 2] = tanh(left[i].toDouble()).toFloat()
-            buffer[offset + i * 2 + 1] = tanh(right[i].toDouble()).toFloat()
-        }
-    }
+            // Vinyl wow/flutter + noise.
+            if (useVinyl) {
+                l = vinyl.process(l)
+                r = vinyl.process(r)
+            }
 
-    private fun applyEq(channel: FloatArray, n: Int) {
-        eqLowShelf.processBlock(channel, channel, 0, n)
-        eqLowMid.processBlock(channel, channel, 0, n)
-        eqMid.processBlock(channel, channel, 0, n)
-        eqHighMid.processBlock(channel, channel, 0, n)
-        eqHighShelf.processBlock(channel, channel, 0, n)
+            // Output gain + soft clip to protect the DAC.
+            buffer[offset + i * 2] = tanh(l * og)
+            buffer[offset + i * 2 + 1] = tanh(r * og)
+        }
     }
 
     fun reset() {
-        eqLowShelf.reset(); eqLowMid.reset(); eqMid.reset(); eqHighMid.reset(); eqHighShelf.reset()
-        compressor.reset(); widener.setWidth(1f); delay.reset(); reverb.reset()
+        for (b in 0..4) { eqL[b].reset(); eqR[b].reset() }
+        compL.reset(); compR.reset()
+        reverb.reset()
+        hrtfMid.reset(); hrtfSide.reset()
+        vinyl.reset()
+        bassKeep.reset()
     }
+
+    // EQ band type ids (match the C engine).
+    private companion object {
+        const val PEAKING = 0
+        const val LOWSHELF = 1
+        const val HIGHSHELF = 2
+        const val LOWPASS = 3
+        const val NOTCH = 4
+    }
+
+    private fun eqSet(band: Int, type: Int, hz: Float, q: Float, gain: Float) {
+        for (c in 0..1) {
+            val bq = if (c == 0) eqL[band] else eqR[band]
+            when (type) {
+                PEAKING -> bq.setPeaking(hz, q, gain)
+                LOWSHELF -> bq.setLowShelf(hz, gain)
+                HIGHSHELF -> bq.setHighShelf(hz, gain)
+                LOWPASS -> bq.setLowPass(hz, q)
+                NOTCH -> bq.setNotch(hz, q)
+            }
+        }
+    }
+
+    private enum class SpatialMode { NONE, ROTATE, FRONT, KARAOKE }
 }

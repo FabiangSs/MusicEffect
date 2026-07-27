@@ -70,6 +70,16 @@ android {
         versionCode = 1
         versionName = "1.0.0"
     }
+    // NDK 27 ships with this SDK install; pin it so the build is reproducible.
+    ndkVersion = "27.0.12077973"
+    // SodaDSP native engine (HRTF 3D + FDN reverb, see src/nativeDsp/c). Pure C,
+    // so no C++ STL/flags are needed.
+    externalNativeBuild {
+        cmake {
+            path = file("src/nativeDsp/c/CMakeLists.txt")
+            version = "3.22.1"
+        }
+    }
     sourceSets["main"].apply {
         manifest.srcFile("src/androidMain/AndroidManifest.xml")
         res.srcDirs("src/androidMain/res")
