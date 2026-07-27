@@ -61,6 +61,15 @@ kotlin {
 }
 
 android {
+    signingConfigs {
+        getByName("debug") {
+            storeFile =
+                file("androidMain/music.jks")
+            storePassword = "123456"
+            keyAlias = "music"
+            keyPassword = "123456"
+        }
+    }
     namespace = "com.sodamusic.player"
     compileSdk = 35
     defaultConfig {

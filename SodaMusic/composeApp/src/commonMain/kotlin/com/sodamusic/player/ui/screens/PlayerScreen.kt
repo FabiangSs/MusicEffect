@@ -34,7 +34,6 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -57,13 +56,7 @@ import com.sodamusic.player.ui.components.PlaylistSheet
 import com.sodamusic.player.ui.components.ProgressBar
 import com.sodamusic.player.ui.components.TrackPicker
 import com.sodamusic.player.utils.getStartupTrackPath
-import com.sodamusic.player.utils.hasNativeFilePicker
-import com.sodamusic.player.utils.openAudioFilePicker
 import com.sodamusic.player.utils.resolveDisplayName
-import com.sodamusic.player.utils.scanLocalTracks
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -77,11 +70,9 @@ fun PlayerScreen() {
     val repeat by player.repeatMode.collectAsState()
     val spectrum by player.spectrum.collectAsState()
     val queue by player.queue.collectAsState()
-    var showPicker by remember { mutableStateOf(!hasNativeFilePicker) }
-    var hasLocalOnStart by remember { mutableStateOf(false) }
+    var showPicker by remember { mutableStateOf(false) }
     var showEffects by remember { mutableStateOf(false) }
     var showPlaylist by remember { mutableStateOf(false) }
-    val scope = rememberCoroutineScope()
 
     val demoTracks = remember {
         listOf(
@@ -112,11 +103,9 @@ fun PlayerScreen() {
         player.play(track)
     }
 
-    // Auto-play on first launch:
-    //  - Desktop: if caee.mp3 is available at the well-known path, play it directly.
-    //  - Android (and other native-picker platforms): open the system file picker so the
-    //    user chooses a real audio file.
-    //  - Otherwise open the in-app TrackPicker (which lists demos + local/online tabs).
+    // On first launch: Desktop auto-plays its well-known startup track if present;
+    // every other platform opens the in-app TrackPicker (which handles scanning and
+    // the system file picker from its own tabs).
     var autoOpened by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) {
         if (autoOpened || currentTrack != null) return@LaunchedEffect
@@ -124,25 +113,6 @@ fun PlayerScreen() {
         val startupPath = getStartupTrackPath()
         when {
             startupPath != null -> pickAndPlayLocal(startupPath)
-            hasNativeFilePicker -> {
-                // If the sandbox already has local audio (e.g. mp3 dropped into
-                // Documents via iOS file sharing), skip the system picker and land
-                // directly on the Local tab of the in-app picker.
-                val local = withContext(Dispatchers.Default) { scanLocalTracks() }
-                if (local.isNotEmpty()) {
-                    hasLocalOnStart = true
-                    showPicker = true
-                } else {
-                    val picked = withContext(Dispatchers.Default) { openAudioFilePicker() }
-                    if (!picked.isNullOrBlank()) {
-                        pickAndPlayLocal(picked.trim())
-                    } else {
-                        // User cancelled the system picker — fall back to in-app dialog so
-                        // they can at least pick a demo track.
-                        showPicker = true
-                    }
-                }
-            }
             else -> showPicker = true
         }
     }
@@ -182,18 +152,7 @@ fun PlayerScreen() {
                                 else MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
-                        IconButton(
-                            onClick = {
-                                if (hasNativeFilePicker) {
-                                    scope.launch {
-                                        val picked = withContext(Dispatchers.Default) { openAudioFilePicker() }
-                                        if (!picked.isNullOrBlank()) pickAndPlayLocal(picked.trim())
-                                    }
-                                } else {
-                                    showPicker = true
-                                }
-                            }
-                        ) {
+                        IconButton(onClick = { showPicker = true }) {
                             Icon(
                                 Icons.Default.LibraryMusic,
                                 contentDescription = "打开音频文件",
@@ -378,7 +337,6 @@ fun PlayerScreen() {
                 player.play(track)
                 showPicker = false
             },
-            startOnLocal = hasLocalOnStart,
             onDismiss = { showPicker = false }
         )
     }

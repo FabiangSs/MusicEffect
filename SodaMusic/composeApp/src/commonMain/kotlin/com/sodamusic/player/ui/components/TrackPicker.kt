@@ -55,10 +55,9 @@ fun TrackPicker(
     demoTracks: List<Track>,
     onSelectTrack: (Track) -> Unit,
     onPlayLocal: (track: Track, queue: List<Track>) -> Unit,
-    startOnLocal: Boolean = false,
     onDismiss: () -> Unit
 ) {
-    var mode by remember { mutableStateOf(if (startOnLocal) Tab.Local else Tab.Demos) }
+    var mode by remember { mutableStateOf(Tab.Local) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
