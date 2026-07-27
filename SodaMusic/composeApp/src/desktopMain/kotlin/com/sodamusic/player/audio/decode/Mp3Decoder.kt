@@ -2,7 +2,7 @@ package com.sodamusic.player.audio.decode
 
 import javazoom.jl.decoder.Bitstream
 import javazoom.jl.decoder.Header
-import javazoom.jl.decoder.Obuffer
+import javazoom.jl.decoder.SampleBuffer
 import java.io.BufferedInputStream
 import java.io.InputStream
 import java.io.PushbackInputStream
@@ -11,13 +11,15 @@ import kotlin.io.path.inputStream
 import kotlin.math.min
 
 /**
- * Decodes an MP3 file to interleaved-stereo 16-bit PCM ShortArray using JLayer (pure Java).
+ * Decodes an MP3 file to interleaved-stereo 16-bit PCM ShortArray using JLayer.
  *
- * We install a custom [Obuffer] via [javazoom.jl.decoder.Decoder.setOutputBuffer] and stream
- * [Obuffer.append] calls into a growing ShortArray. JLayer calls append(channel, short) for
- * each sample after float→short conversion; L is always delivered before R within a frame.
+ * Uses JLayer's built-in [SampleBuffer] (the tested, canonical path) rather than
+ * a hand-rolled Obuffer. The earlier custom Obuffer applied the wrong float->short
+ * scale and clipped ~99% of samples, which was the source of the desktop crackle.
  *
- * For mono sources, we duplicate L into R so downstream code can assume stereo output.
+ * Per frame we copy [SampleBuffer]'s interleaved output (its internal buffer is
+ * reused across frames, so each must be copied before the next decode). Mono
+ * sources are upmixed to stereo so downstream code can always assume 2 channels.
  */
 object Mp3Decoder {
     data class Result(
@@ -30,14 +32,13 @@ object Mp3Decoder {
     fun decode(path: Path): Result? {
         var sampleRate = 0
         var sourceChannels = 0
-        var framesDecoded = 0
-        var maxAbs = 0
-        val collected = ArrayList<Short>(1 shl 20)
-        // Interleave buffer: we collect L samples then back-fill R slots.
-        var leftCursor = 0
+        val chunks = ArrayList<ShortArray>(4096)
+        var total = 0
 
         try {
             val raw = skipId3v2(path.inputStream().buffered())
+            // Guard wrapper: JLayer's Bitstream closes its InputStream on EOS; we
+            // own the underlying stream and close it ourselves.
             val guarded = object : InputStream() {
                 override fun read() = raw.read()
                 override fun read(b: ByteArray, off: Int, len: Int) = raw.read(b, off, len)
@@ -48,61 +49,55 @@ object Mp3Decoder {
 
             val bitstream = Bitstream(guarded)
             val decoder = javazoom.jl.decoder.Decoder()
-            val ob = object : Obuffer() {
-                override fun append(channel: Int, value: Short) {
-                    val v = value.toInt()
-                    val av = if (v < 0) -v else v
-                    if (av > maxAbs) maxAbs = av
-                    if (channel == 0) {
-                        collected.add(value)
-                        collected.add(0) // placeholder for right
-                    } else {
-                        if (leftCursor < collected.size) collected[leftCursor + 1] = value
-                        leftCursor += 2
-                    }
-                }
-                override fun appendSamples(channel: Int, f: FloatArray) {
-                    for (s in f) append(channel, (s * 32767f).toInt().coerceIn(-32768, 32767).toShort())
-                }
-                override fun clear_buffer() {
-                    // After a frame is fully delivered, reset the cursor to point to the
-                    // next (still-empty) L slot. This is necessary because JLayer calls
-                    // clear_buffer() between frames; without this, leftCursor drifts.
-                    leftCursor = collected.size
-                }
-                override fun close() {}
-                override fun write_buffer(v: Int) {}
-                override fun set_stop_flag() {}
-            }
-            decoder.setOutputBuffer(ob)
+            var sb: SampleBuffer? = null
 
             while (true) {
                 val header: Header = bitstream.readFrame() ?: break
                 if (sampleRate == 0) {
                     sampleRate = header.frequency()
                     sourceChannels = if (header.mode() == Header.SINGLE_CHANNEL) 1 else 2
+                    sb = SampleBuffer(sampleRate, sourceChannels).also { decoder.setOutputBuffer(it) }
                 }
                 decoder.decodeFrame(header, bitstream)
-                framesDecoded++
+                val buf = sb!!.buffer
+                val len = sb!!.bufferLength
+                // SampleBuffer reuses its internal array between frames -> copy now.
+                chunks.add(buf.copyOf(len))
+                total += len
                 bitstream.closeFrame()
             }
             guarded.reallyClose()
 
-            if (sampleRate <= 0 || collected.isEmpty()) {
-                return null
-            }
-
-            val samples = collected.toShortArray()
-            if (sourceChannels == 1) {
-                var i = 1
-                while (i < samples.size) { samples[i] = samples[i - 1]; i += 2 }
-            }
-            val totalPerChannel = samples.size / 2
-            val durationMs = totalPerChannel * 1000L / sampleRate
-            return Result(samples, sampleRate, 2, durationMs)
+            if (sampleRate <= 0 || total == 0) return null
         } catch (t: Throwable) {
             return null
         }
+
+        // Merge per-frame chunks into one contiguous buffer.
+        val samples = ShortArray(total)
+        var off = 0
+        for (c in chunks) {
+            System.arraycopy(c, 0, samples, off, c.size)
+            off += c.size
+        }
+
+        // Upmix mono -> stereo.
+        if (sourceChannels == 1) {
+            val stereo = ShortArray(total * 2)
+            var i = 0
+            while (i < total) {
+                val v = samples[i]
+                stereo[i * 2] = v
+                stereo[i * 2 + 1] = v
+                i++
+            }
+            val durationMs = total * 1000L / sampleRate
+            return Result(stereo, sampleRate, 2, durationMs)
+        }
+
+        val totalPerChannel = samples.size / 2
+        val durationMs = totalPerChannel * 1000L / sampleRate
+        return Result(samples, sampleRate, 2, durationMs)
     }
 
     private fun skipId3v2(inputStream: BufferedInputStream): BufferedInputStream {

@@ -65,3 +65,7 @@ demo*.png
 guide.txt
 desk.webp
 phone.webp
+
+# Local DSP diagnostics (not part of the project)
+Analyze.java
+.tmp_analyze/
