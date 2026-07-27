@@ -1,10 +1,11 @@
 package com.sodamusic.player
 
 import com.sodamusic.player.audio.NativeAudioPlayer
+import com.sodamusic.player.audio.decode.Mp3Decoder
+import com.sodamusic.player.audio.effects.AudioEffect
 import com.sodamusic.player.audio.effects.EffectProcessor
 import com.sodamusic.player.audio.effects.FFT
 import com.sodamusic.player.audio.effects.Resampler
-import com.sodamusic.player.audio.decode.Mp3Decoder
 import com.sodamusic.player.model.PlayState
 import com.sodamusic.player.model.Track
 import com.sodamusic.player.model.TrackSource
@@ -12,6 +13,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -24,21 +26,32 @@ import javax.sound.sampled.AudioFormat
 import javax.sound.sampled.AudioSystem
 import javax.sound.sampled.FloatControl
 import javax.sound.sampled.SourceDataLine
-import kotlin.io.path.Path
-import kotlin.math.PI
 import kotlin.math.min
-import kotlin.math.sin
 
+/**
+ * Desktop player. Real-time, per-chunk pipeline:
+ *
+ *   JLayer/WAV decode  ->  [per-track EffectProcessor at the playback rate]  ->  SourceDataLine
+ *
+ * Refactor notes (these were the sources of the old crackle):
+ *   - The line is opened at the SOURCE sample rate, so in the common case there is
+ *     NO resampling at all (the old code resampled to 44.1k for DSP and back, twice,
+ *     with a filter-less linear interpolator -> aliasing on 48k->44.1k downsamples).
+ *   - DSP runs at the playback rate (a per-track EffectProcessor), so EQ/reverb/HRTF
+ *     coefficients are correct without resampling-for-DSP.
+ *   - Mono is upmixed to stereo up front (the old resample branch skipped this for
+ *     mono sources -> garbled interleaving).
+ *   - No manual throttle: SourceDataLine.write() is blocking and is the only
+ *     backpressure, so the buffer can't underrun from a bad delay calc.
+ *   - Effects are applied per chunk in real time, so switching a preset mid-track
+ *     is live, and seek actually jumps the read head (+ flush).
+ */
 class DesktopAudioPlayer : NativeAudioPlayer {
 
-    // We output to SourceDataLine at whatever sample rate the source is.
-    // sampleRate property stays 44100 for the EffectProcessor (which is tuned to 44.1k);
-    // when an effect is active we run DSP at 44100 then resample up to the source rate.
     override val sampleRate: Int = 44100
 
     private var line: SourceDataLine? = null
     private var playJob: Job? = null
-    private var lineFormat: AudioFormat? = null
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
     private val _playState = MutableStateFlow(PlayState.IDLE)
@@ -50,14 +63,11 @@ class DesktopAudioPlayer : NativeAudioPlayer {
     private val _spectrum = MutableStateFlow(FloatArray(32))
     override val spectrum: StateFlow<FloatArray> = _spectrum.asStateFlow()
 
-    @Volatile
-    private var paused = false
+    @Volatile private var paused = false
+    @Volatile private var totalDurationMs: Long = 0
+    @Volatile private var pendingEffect: AudioEffect = AudioEffect.NONE
+    @Volatile private var pendingSeekMs: Long = -1L
 
-    @Volatile
-    private var totalDurationMs: Long = 0
-
-    @Volatile
-    private var currentSampleRate: Int = 44100
     override val positionMs: Long get() = _currentPosition.value
     override val durationMs: Long get() = totalDurationMs
 
@@ -65,6 +75,8 @@ class DesktopAudioPlayer : NativeAudioPlayer {
         stop()
         _playState.value = PlayState.BUFFERING
         _currentPosition.value = 0L
+        pendingEffect = effectProcessor.currentEffect
+        pendingSeekMs = -1L
 
         playJob = scope.launch {
             val decoded = decodeToPcm(track)
@@ -72,104 +84,92 @@ class DesktopAudioPlayer : NativeAudioPlayer {
                 _playState.value = PlayState.ERROR
                 return@launch
             }
-            val (srcSamples, srcSr, srcChannels) = decoded
-            totalDurationMs = (srcSamples.size / srcChannels) * 1000L / srcSr
-            currentSampleRate = srcSr
+            // Always stereo from here on (mono sources are upmixed up front).
+            val srcPcm = if (decoded.channels == 1) monoToStereo(decoded.samples) else decoded.samples
+            val srcSr = decoded.sampleRate
+            totalDurationMs = (srcPcm.size / 2L) * 1000L / srcSr
 
-            // Final PCM that will be sent to the sound card (interleaved stereo s16 @ outSr).
-            val outSamples: ShortArray
-            val outSr: Int
-            val useEffects = effectProcessor.currentEffect != com.sodamusic.player.audio.effects.AudioEffect.NONE
-
-            if (useEffects) {
-                // DSP is tuned for 44100 Hz. Resample source -> 44100 if needed, run the chain,
-                // then the output stays at 44100 (the OS mixer will handle the last mile).
-                val dspRate = 44100
-                val dspStereo = if (srcSr != dspRate) {
-                    Resampler.resampleStereo(srcSamples, srcSr, dspRate)
-                } else if (srcChannels == 1) {
-                    monoToStereo(srcSamples)
-                } else srcSamples
-
-                val floatBuf = FloatArray(dspStereo.size)
-                for (i in dspStereo.indices) floatBuf[i] = dspStereo[i] / 32768f
-
-                var processed = 0
-                val blockSize = 2048 // frames per processInterleaved call
-                while (processed < dspStereo.size / 2) {
-                    val frames = minOf(blockSize, dspStereo.size / 2 - processed)
-                    effectProcessor.processInterleaved(floatBuf, processed * 2, frames)
-                    processed += frames
-                }
-                outSamples = Resampler.resampleFloatToS16(floatBuf, dspRate, dspRate) // stays at 44100
-                outSr = dspRate
-            } else {
-                // Bypass all DSP — deliver the decoded PCM directly.
-                outSamples = if (srcChannels == 1) monoToStereo(srcSamples) else srcSamples
-                outSr = srcSr
+            // Open the line at the SOURCE rate. Only if the OS mixer rejects it do we
+            // fall back to 48k/44.1k and resample once (single pass, no double hop).
+            val opened = openLineAt(srcSr)
+            if (opened == null) {
+                _playState.value = PlayState.ERROR
+                return@launch
             }
-
-            // Open the line at the actual output sample rate (zero resampling for bypass path).
-            val outFormat = AudioFormat(outSr.toFloat(), 16, 2, true, false)
-            val dataLine = try {
-                val dl = AudioSystem.getSourceDataLine(outFormat)
-                dl.open(outFormat, 65536) // 64 KB buffer ≈ 340 ms @ 48k stereo s16
-                dl
-            } catch (e: Exception) {
-                // Fallback to 48000 if the native rate isn't supported.
-                val fallbackFormat = AudioFormat(48000f, 16, 2, true, false)
-                val dl = AudioSystem.getSourceDataLine(fallbackFormat)
-                dl.open(fallbackFormat, 65536)
-                dl
-            }
-            dataLine.start()
+            val (dataLine, playSr) = opened
             line = dataLine
-            lineFormat = dataLine.format
-            val lineSr = dataLine.format.sampleRate.toInt()
-            val finalSamples = if (lineSr != outSr) {
-                Resampler.resampleStereo(outSamples, outSr, lineSr)
-            } else outSamples
-            val actualOutSr = lineSr
-            totalDurationMs = (finalSamples.size / 2) * 1000L / actualOutSr
 
+            val pcm = if (playSr != srcSr) Resampler.resampleStereo(srcPcm, srcSr, playSr) else srcPcm
+            val totalFrames = pcm.size / 2
+
+            // DSP at the playback rate -> correct coefficients, no resample-for-DSP.
+            val dsp = EffectProcessor(playSr).also { it.configure(pendingEffect) }
+            var currentEffect = pendingEffect
+
+            dataLine.start()
             _playState.value = PlayState.PLAYING
+
+            val chunkFrames = 2048
+            val frameSize = 4
+            val byteBuf = ByteArray(chunkFrames * frameSize)
+            val floatBuf = FloatArray(chunkFrames * 2)
+            val spectrumBuf = FloatArray(256)
+            var frameOff = 0
+            var chunkCounter = 0
+
             try {
-                val frameSize = 4
-                val chunkFrames = 4096
-                val byteBuf = ByteArray(chunkFrames * frameSize)
-                var offset = 0
-                val startNs = System.nanoTime()
+                while (isActive && _playState.value != PlayState.STOPPED) {
+                    if (paused) { delay(15); continue }
 
-                while (isActive && offset < finalSamples.size && _playState.value != PlayState.STOPPED) {
-                    if (paused) {
-                        kotlinx.coroutines.delay(20)
-                        continue
+                    // Live effect switch at the chunk boundary.
+                    if (pendingEffect != currentEffect) {
+                        currentEffect = pendingEffect
+                        dsp.configure(currentEffect)
                     }
 
-                    val framesToWrite = minOf(chunkFrames, (finalSamples.size - offset) / 2)
-                    if (framesToWrite <= 0) break
-
-                    for (i in 0 until framesToWrite * 2) {
-                        val s = finalSamples[offset + i].toInt()
-                        val bi = i * 2
-                        byteBuf[bi] = (s and 0xFF).toByte()
-                        byteBuf[bi + 1] = ((s shr 8) and 0xFF).toByte()
+                    // Real seek: drop the buffered audio and jump the read head.
+                    if (pendingSeekMs >= 0) {
+                        val target = (pendingSeekMs * playSr / 1000).toInt().coerceIn(0, (totalFrames - 1))
+                        try { dataLine.flush(); dataLine.start() } catch (_: Exception) {}
+                        frameOff = target
+                        pendingSeekMs = -1L
                     }
-                    dataLine.write(byteBuf, 0, framesToWrite * frameSize)
-                    offset += framesToWrite * 2
-                    _currentPosition.value = (offset / 2L) * 1000L / actualOutSr
 
-                    // Drive the visualizer: take a mono 256-sample window around the playhead
-                    // and run a small FFT. Cheap enough to do each chunk (~85 ms apart).
-                    updateSpectrum(finalSamples, offset)
+                    if (frameOff >= totalFrames) break
+                    val frames = min(chunkFrames, totalFrames - frameOff)
+                    val base = frameOff * 2
 
-                    // Light throttling: don't get more than ~250 ms ahead of real time.
-                    val elapsedMs = (System.nanoTime() - startNs) / 1_000_000
-                    val audioMs = _currentPosition.value
-                    val aheadMs = audioMs - elapsedMs
-                    if (aheadMs > 250) kotlinx.coroutines.delay(aheadMs - 200)
+                    if (currentEffect != AudioEffect.NONE) {
+                        // s16 -> float, run the chain, -> s16 bytes.
+                        for (i in 0 until frames * 2) floatBuf[i] = pcm[base + i] / 32768f
+                        dsp.processInterleaved(floatBuf, 0, frames)
+                        var bi = 0
+                        for (i in 0 until frames * 2) {
+                            val s = (floatBuf[i] * 32767f).toInt().coerceIn(-32768, 32767)
+                            byteBuf[bi++] = (s and 0xFF).toByte()
+                            byteBuf[bi++] = ((s shr 8) and 0xFF).toByte()
+                        }
+                    } else {
+                        // Bit-perfect passthrough (no float round-trip).
+                        var bi = 0
+                        for (i in 0 until frames * 2) {
+                            val s = pcm[base + i].toInt()
+                            byteBuf[bi++] = (s and 0xFF).toByte()
+                            byteBuf[bi++] = ((s shr 8) and 0xFF).toByte()
+                        }
+                    }
+
+                    // Blocking write = the only backpressure. Never more than one
+                    // buffer ahead, so no underrun from a bad throttle.
+                    dataLine.write(byteBuf, 0, frames * frameSize)
+                    frameOff += frames
+                    _currentPosition.value = frameOff * 1000L / playSr
+
+                    // Spectrum every 4 chunks (~93 ms) to keep GC light. Reuses a buffer.
+                    chunkCounter++
+                    if (chunkCounter % 4 == 0) updateSpectrum(pcm, frameOff, spectrumBuf)
                 }
-                dataLine.drain()
+                try { if (!paused) dataLine.drain() } catch (_: Exception) {}
                 _playState.value = PlayState.STOPPED
             } catch (e: Exception) {
                 e.printStackTrace()
@@ -177,30 +177,48 @@ class DesktopAudioPlayer : NativeAudioPlayer {
             } finally {
                 try { dataLine.close() } catch (_: Exception) {}
                 line = null
-                lineFormat = null
             }
         }
     }
 
-    private fun monoToStereo(mono: ShortArray): ShortArray {
-        val out = ShortArray(mono.size * 2)
-        for (i in mono.indices) { out[i * 2] = mono[i]; out[i * 2 + 1] = mono[i] }
-        return out
+    /**
+     * Try the source rate first; fall back to 48 kHz then 44.1 kHz. Returns the
+     * opened line and the rate it actually got. Buffer targets ~350 ms.
+     */
+    private fun openLineAt(srcSr: Int): Pair<SourceDataLine, Int>? {
+        val candidates = linkedSetOf(srcSr, 48000, 44100)
+        for (sr in candidates) {
+            val fmt = AudioFormat(sr.toFloat(), 16, 2, true, false)
+            try {
+                val dl = AudioSystem.getSourceDataLine(fmt)
+                val bufBytes = (sr * 4 * 350 / 1000).coerceIn(32768, 262144)
+                dl.open(fmt, bufBytes)
+                return dl to sr
+            } catch (_: Exception) {
+                // try next candidate rate
+            }
+        }
+        return null
     }
 
     /** Window the interleaved-stereo PCM around [head], downmix to mono, FFT -> bands. */
-    private fun updateSpectrum(samples: ShortArray, head: Int) {
-        val window = 256
+    private fun updateSpectrum(samples: ShortArray, head: Int, mono: FloatArray) {
+        val window = mono.size
         if (samples.size < window * 2) return
-        val startBase = (head / 2 - window / 2) * 2
+        val startBase = (head - window / 2) * 2
         val start = startBase.coerceIn(0, samples.size - window * 2)
-        val mono = FloatArray(window)
         for (i in 0 until window) {
             val s0 = samples[start + i * 2].toInt()
             val s1 = samples[start + i * 2 + 1].toInt()
             mono[i] = ((s0 + s1) / 2).toFloat() / 32768f
         }
         _spectrum.value = FFT.computeBands(mono, 32)
+    }
+
+    private fun monoToStereo(mono: ShortArray): ShortArray {
+        val out = ShortArray(mono.size * 2)
+        for (i in mono.indices) { out[i * 2] = mono[i]; out[i * 2 + 1] = mono[i] }
+        return out
     }
 
     private data class Decoded(val samples: ShortArray, val sampleRate: Int, val channels: Int)
@@ -235,22 +253,23 @@ class DesktopAudioPlayer : NativeAudioPlayer {
     }
 
     private fun decodeDemoTone(track: Track, baseFreq: Float = 440f): Decoded {
+        val sr = 44100
         val durMs = track.durationMs.coerceAtLeast(60_000)
-        val totalFrames = (44100 * durMs / 1000).toInt()
+        val totalFrames = (sr * durMs / 1000).toInt()
         val out = ShortArray(totalFrames * 2)
         for (i in 0 until totalFrames) {
-            val t = i.toFloat() / 44100f
-            val env = (sin(PI.toFloat() * t / (durMs / 1000f)) * 0.5f + 0.5f)
+            val t = i.toFloat() / sr.toFloat()
+            val env = (kotlin.math.sin(kotlin.math.PI.toFloat() * t / (durMs / 1000f)) * 0.5f + 0.5f)
             val sample = (
-                sin(2f * PI.toFloat() * baseFreq * t) * 0.25f +
-                sin(2f * PI.toFloat() * (baseFreq * 1.25f) * t) * 0.20f +
-                sin(2f * PI.toFloat() * (baseFreq * 1.5f) * t) * 0.20f +
-                sin(2f * PI.toFloat() * (baseFreq * 2f) * t) * 0.15f
+                kotlin.math.sin(2f * kotlin.math.PI.toFloat() * baseFreq * t) * 0.25f +
+                kotlin.math.sin(2f * kotlin.math.PI.toFloat() * (baseFreq * 1.25f) * t) * 0.20f +
+                kotlin.math.sin(2f * kotlin.math.PI.toFloat() * (baseFreq * 1.5f) * t) * 0.20f +
+                kotlin.math.sin(2f * kotlin.math.PI.toFloat() * (baseFreq * 2f) * t) * 0.15f
                 ) * env * 0.7f
             val s = (sample * 32767f).toInt().toShort()
             out[i * 2] = s; out[i * 2 + 1] = s
         }
-        return Decoded(out, 44100, 2)
+        return Decoded(out, sr, 2)
     }
 
     private fun readWav(path: Path): Triple<ShortArray, Int, Int>? {
@@ -292,28 +311,37 @@ class DesktopAudioPlayer : NativeAudioPlayer {
 
     override fun pause() {
         paused = true
-        _playState.value = PlayState.PAUSED
-        line?.stop()
+        if (_playState.value == PlayState.PLAYING || _playState.value == PlayState.BUFFERING) {
+            _playState.value = PlayState.PAUSED
+        }
+        try { line?.stop() } catch (_: Exception) {}
     }
 
     override fun resume() {
         paused = false
-        _playState.value = PlayState.PLAYING
-        line?.start()
+        if (_playState.value == PlayState.PAUSED) _playState.value = PlayState.PLAYING
+        try { line?.start() } catch (_: Exception) {}
     }
 
     override fun stop() {
-        paused = false
         _playState.value = PlayState.STOPPED
-        _spectrum.value = FloatArray(32)
+        paused = false
+        pendingSeekMs = -1L
         playJob?.cancel()
         playJob = null
-        try { line?.stop(); line?.close() } catch (_: Exception) {}
+        try { line?.stop(); line?.flush(); line?.close() } catch (_: Exception) {}
         line = null
-        lineFormat = null
+        _spectrum.value = FloatArray(32)
     }
 
-    override fun seekTo(positionMs: Long) { _currentPosition.value = positionMs }
+    override fun seekTo(positionMs: Long) {
+        pendingSeekMs = positionMs.coerceAtLeast(0L)
+        _currentPosition.value = positionMs
+    }
+
+    override fun applyEffect(effect: AudioEffect) {
+        pendingEffect = effect
+    }
 
     override fun setVolume(volume: Float) {
         val dl = line ?: return
